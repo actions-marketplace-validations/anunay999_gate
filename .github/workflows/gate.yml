@@ -33,6 +33,8 @@ jobs:
         with:
           ref: ${{ env.GATE_HEAD }}
           fetch-depth: 0
+          filter: blob:none
+          fetch-tags: false
       - name: Install gate
         run: cargo build --release --locked && echo "$PWD/target/release" >> "$GITHUB_PATH"
       - name: Fail when this workflow drifted from ci.config.json
@@ -43,13 +45,28 @@ jobs:
           path: .gate/ledger.jsonl
           key: gate-ledger-${{ github.run_id }}
           restore-keys: gate-ledger-
+      - name: Restore parse cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .gate/parse-cache.json
+          key: gate-parse-v1-${{ github.sha }}
+          restore-keys: gate-parse-v1-
       - name: Decide
         id: decide
         run: gate decide --tier auto --github --out .gate/decision.json
+      - name: Save parse cache
+        if: hashFiles('.gate/parse-cache.json') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .gate/parse-cache.json
+          key: gate-parse-v1-${{ hashFiles('.gate/parse-cache.json') }}
       - uses: actions/upload-artifact@v4
         with:
           name: gate-decision
-          path: .gate/decision.json
+          path: |
+            .gate/decision.json
+            .gate/ledger.jsonl
           include-hidden-files: true
 
   run-plain:
@@ -65,6 +82,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.GATE_HEAD }}
+          persist-credentials: false
       - name: Install gate
         run: cargo build --release --locked && echo "$PWD/target/release" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
@@ -72,7 +90,16 @@ jobs:
           name: gate-decision
           path: .gate
       - name: Run the check
-        run: gate run --record .gate/decision.json --check "${{ matrix.check }}" --shard "${{ matrix.shard }}"
+        env:
+          GATE_CHECK: ${{ matrix.check }}
+          GATE_BATCH: ${{ matrix.batch }}
+          GATE_SHARD: ${{ matrix.shard }}
+        run: |
+          if [ -n "$GATE_BATCH" ]; then
+            gate run --record .gate/decision.json --batch "$GATE_BATCH" --shard "$GATE_SHARD"
+          else
+            gate run --record .gate/decision.json --check "$GATE_CHECK" --shard "$GATE_SHARD"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -109,10 +136,24 @@ jobs:
           path: .gate/ledger.jsonl
           key: gate-ledger-${{ github.run_id }}
           restore-keys: gate-ledger-
+      # Merge the ledger snapshot captured during plan so cache eviction or
+      # concurrent runs cannot invalidate ledger hits recorded by plan.
+      - name: Merge ledger snapshot
+        if: needs.plan.result == 'success'
+        run: |
+          mkdir -p .gate
+          for snap in .gate/artifacts/gate-decision/ledger.jsonl .gate/artifacts/ledger.jsonl; do
+            if [ -f "$snap" ]; then
+              cat "$snap" >> .gate/ledger.jsonl
+            fi
+          done
       # Remembers what passed, by content hash, so no later run repeats it.
       - name: Record passes
         if: needs.plan.result == 'success'
-        run: gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --write-ledger --no-fail
+        run: gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --write-ledger --summary --no-fail
+      - name: Compact the ledger
+        if: needs.plan.result == 'success'
+        run: gate ledger compact --max-age-days 30
       - uses: actions/cache/save@v4
         if: needs.plan.result == 'success'
         with:
@@ -124,8 +165,17 @@ jobs:
         run: |
           failed=0
           for name in "gate / required"; do
-            if gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --name "$name"; then state=success; else state=failure; failed=1; fi
-            gh api "repos/$GITHUB_REPOSITORY/statuses/$GATE_HEAD" -f state="$state" -f context="$name" \
-              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
+            # Exit 3: a draft with nothing failed; the status waits for the ready tier.
+            rc=0; gate verify --artifacts .gate/artifacts --head "$GATE_HEAD" --name "$name" || rc=$?
+            case $rc in 0) state=success ;; 3) state=pending ;; *) state=failure; failed=1 ;; esac
+            if ! err=$(gh api "repos/$GITHUB_REPOSITORY/statuses/$GATE_HEAD" -f state="$state" -f context="$name" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" 2>&1 >/dev/null); then
+              if printf '%s' "$err" | grep -qiE '403|Resource not accessible by integration'; then
+                echo "gate: note: skipping commit status '$name' (read-only token, e.g. fork PR)" >&2
+              else
+                printf '%s\n' "$err" >&2
+                exit 1
+              fi
+            fi
           done
           exit $failed
